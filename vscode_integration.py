@@ -4,41 +4,65 @@ VS Code Remote Integration
 Helper functions for opening directories in VS Code via Remote-SSH
 """
 
-import subprocess
-import json
 import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 from typing import Optional, Tuple
+from urllib.parse import quote
 
 
 class VSCodeRemote:
-    """Handle VS Code Remote-SSH integration"""
-    
+    """Handle VS Code Remote-SSH integration."""
+
+    @staticmethod
+    def _cli():
+        if sys.platform != "win32":
+            code = shutil.which("code")
+            if code:
+                return [code], None
+        else:
+            wrapper = shutil.which("code.cmd")
+            root = Path(wrapper).resolve().parent.parent if wrapper else None
+            if root is None:
+                executable = shutil.which("Code.exe")
+                if executable:
+                    root = Path(executable).resolve().parent
+            if root:
+                code = root / "Code.exe"
+                cli = root / "resources" / "app" / "out" / "cli.js"
+                if code.is_file() and cli.is_file():
+                    # Launch the same CLI as code.cmd without routing paths through cmd.exe.
+                    env = os.environ.copy()
+                    env.pop("VSCODE_DEV", None)
+                    env["ELECTRON_RUN_AS_NODE"] = "1"
+                    return [str(code), str(cli)], env
+        raise FileNotFoundError("VS Code CLI not found. Make sure code is on PATH.")
+
+    @staticmethod
+    def _run_cli(*args):
+        command, env = VSCodeRemote._cli()
+        return subprocess.run(
+            [*command, *args], env=env, timeout=10, capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+        )
+
     @staticmethod
     def is_vscode_installed() -> bool:
-        """Check if VS Code CLI is available"""
         try:
-            result = subprocess.run(['code', '--version'], 
-                                  capture_output=True, 
-                                  timeout=5)
-            return result.returncode == 0
-        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return VSCodeRemote._run_cli("--version").returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
             return False
-    
+
     @staticmethod
     def is_remote_ssh_installed() -> bool:
-        """Check if Remote-SSH extension is installed"""
         try:
-            result = subprocess.run(['code', '--list-extensions'], 
-                                  capture_output=True, 
-                                  text=True, 
-                                  timeout=10)
-            if result.returncode == 0:
-                extensions = result.stdout.lower()
-                return 'ms-vscode-remote.remote-ssh' in extensions
+            result = VSCodeRemote._run_cli("--list-extensions")
+            return result.returncode == 0 and "ms-vscode-remote.remote-ssh" in result.stdout.lower().splitlines()
+        except (OSError, subprocess.TimeoutExpired):
             return False
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            return False
-    
+
     @staticmethod
     def get_ssh_config_hosts() -> list:
         """Get configured SSH hosts from ~/.ssh/config"""
@@ -61,50 +85,33 @@ class VSCodeRemote:
         return hosts
     
     @staticmethod
-    def open_remote_directory(hostname: str, username: str, port: int, 
-                             remote_path: str, new_window: bool = False) -> Tuple[bool, str]:
-        """
-        Open a remote directory in VS Code
-        
-        Args:
-            hostname: SSH hostname
-            username: SSH username
-            port: SSH port
-            remote_path: Remote directory path
-            new_window: Open in new window
-        
-        Returns:
-            Tuple of (success, message)
-        """
-        if not VSCodeRemote.is_vscode_installed():
-            return False, "VS Code CLI not found. Make sure 'code' is in your PATH."
-        
-        if not VSCodeRemote.is_remote_ssh_installed():
-            return False, "Remote-SSH extension not installed. Install it from VS Code marketplace."
-        
+    def open_remote_directory(hostname: str, username: str, port: int,
+                              remote_path: str, new_window: bool = False, *,
+                              host_alias: Optional[str] = None,
+                              workspace: bool = False) -> Tuple[bool, str]:
+        """Open an absolute POSIX remote path as a folder or workspace."""
+        host = f"[{hostname}]" if ":" in hostname else hostname
+        ssh_target = host_alias or (f"{username}@{host}:{port}" if port != 22 else f"{username}@{host}")
+        authority = quote(f"ssh-remote+{ssh_target}", safe="+@:[]")
+        uri = f"vscode-remote://{authority}{quote(remote_path, safe='/')}"
+        args = ["--file-uri" if workspace else "--folder-uri", uri]
+        if new_window:
+            args.insert(0, "--new-window")
+
         try:
-            # Format: ssh-remote+user@host:port
-            ssh_target = f"{username}@{hostname}"
-            if port != 22:
-                ssh_target += f":{port}"
-            
-            # Build command
-            cmd = ['code']
-            if new_window:
-                cmd.append('--new-window')
-            cmd.extend(['--remote', f'ssh-remote+{ssh_target}', remote_path])
-            
-            # Execute command
-            subprocess.Popen(cmd, 
-                           stdout=subprocess.DEVNULL, 
-                           stderr=subprocess.DEVNULL,
-                           start_new_session=True)
-            
-            return True, f"Opening {remote_path} on {ssh_target} in VS Code..."
-            
-        except Exception as e:
-            return False, f"Failed to open VS Code: {str(e)}"
-    
+            result = VSCodeRemote._run_cli("--list-extensions")
+            if result.returncode:
+                return False, result.stderr.strip() or "Could not query VS Code extensions."
+            if "ms-vscode-remote.remote-ssh" not in result.stdout.lower().splitlines():
+                return False, "Install the Remote - SSH extension in VS Code."
+            result = VSCodeRemote._run_cli(*args)
+            if result.returncode:
+                return False, result.stderr.strip() or "VS Code did not accept the remote path."
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return False, str(error)
+
+        return True, f"Opening {remote_path} on {ssh_target} in VS Code."
+
     @staticmethod
     def add_ssh_host_to_config(hostname: str, username: str, port: int = 22, 
                                key_file: Optional[str] = None, 

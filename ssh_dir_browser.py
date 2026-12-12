@@ -1,378 +1,307 @@
 #!/usr/bin/env python3
-"""
-SSH Directory Browser with VS Code Integration
-Browse remote directories via SSH and open them in VS Code
-"""
+"""Browse remote directories over SSH and open them in VS Code."""
 
-import curses
-import sys
-import subprocess
-import os
-from typing import List, Optional, Tuple
 import argparse
+import posixpath
+import stat
+import sys
+from contextlib import suppress
+from typing import List, Optional, Tuple
+
+from vscode_integration import VSCodeRemote
+
+try:
+    import curses
+except ImportError:
+    curses = None
+
+
+def terminal_help():
+    if sys.platform == "win32":
+        return "Install or upgrade ssh-to-code with pipx on a supported Windows Python."
+    return "Use a Python installation with curses and run the command in a terminal."
 
 
 class DirectoryBrowser:
-    """Interactive terminal-based directory browser"""
-    
-    def __init__(self, ssh_handler, start_path: str = "/"):
+    """Interactive terminal-based browser for POSIX remote paths."""
+
+    def __init__(self, ssh_handler, start_path: str = "/", vscode_host: Optional[str] = None):
         self.ssh_handler = ssh_handler
         self.current_path = start_path
+        self.vscode_host = vscode_host
         self.selected_index = 0
         self.scroll_offset = 0
-        self.items: List[Tuple[str, str]] = []  # (name, type)
+        self.items: List[Tuple[str, str]] = []
         self.status_message = ""
-        
-    def get_directory_contents(self) -> List[Tuple[str, str]]:
-        """Get directory contents from remote server"""
-        try:
-            # List directory with details (-F adds indicators for file types)
-            cmd = f"ls -1F '{self.current_path}'"
-            output = self.ssh_handler.execute_command(cmd)
-            
-            if not output:
-                return []
-            
-            items = []
-            # Add parent directory option if not at root
-            if self.current_path != "/":
-                items.append(("..", "dir"))
-            
-            for line in output.strip().split('\n'):
-                if not line:
-                    continue
-                    
-                # Check file type indicator
-                if line.endswith('/'):
-                    items.append((line[:-1], "dir"))
-                elif line.endswith('*'):
-                    items.append((line[:-1], "exec"))
-                elif line.endswith('@'):
-                    items.append((line[:-1], "link"))
-                else:
-                    items.append((line, "file"))
-            
-            return items
-        except Exception as e:
-            self.status_message = f"Error: {str(e)}"
-            return []
-    
-    def navigate_to(self, item_name: str):
-        """Navigate to a directory"""
-        if item_name == "..":
-            # Go to parent directory
-            self.current_path = os.path.dirname(self.current_path)
-            if not self.current_path:
-                self.current_path = "/"
-        else:
-            # Go to subdirectory
-            if self.current_path == "/":
-                self.current_path = f"/{item_name}"
+
+    def get_directory_contents(self, path=None) -> List[Tuple[str, str]]:
+        """List visible files with their SFTP types and include a parent entry."""
+        path = self.current_path if path is None else path
+        entries = self.ssh_handler.open_sftp().listdir_attr(path)
+        items = [("..", "dir")] if path != "/" else []
+        for entry in sorted(entries, key=lambda entry: (entry.filename.casefold(), entry.filename)):
+            name = entry.filename
+            if name.startswith("."):
+                continue
+            mode = entry.st_mode or 0
+            if stat.S_ISDIR(mode):
+                item_type = "dir"
+            elif stat.S_ISLNK(mode):
+                item_type = "link"
+            elif stat.S_ISREG(mode) and mode & 0o111:
+                item_type = "exec"
             else:
-                self.current_path = f"{self.current_path}/{item_name}"
-        
-        self.selected_index = 0
-        self.scroll_offset = 0
-        self.items = self.get_directory_contents()
-    
+                item_type = "file"
+            items.append((name, item_type))
+        return items
+
+    def load_directory(self, path, status="", reset=True):
+        try:
+            items = self.get_directory_contents(path)
+        except (OSError, EOFError) as error:
+            self.status_message = f"Cannot list {path}: {error}"
+            return False
+
+        self.current_path = path
+        self.items = items
+        self.status_message = status
+        if reset:
+            self.selected_index = 0
+            self.scroll_offset = 0
+        else:
+            self.selected_index = max(0, min(self.selected_index, len(items) - 1))
+        return True
+
+    def navigate_to(self, item_name: str):
+        """Change directories only after the new directory has loaded."""
+        if item_name == "..":
+            path = posixpath.dirname(self.current_path) or "/"
+        else:
+            path = posixpath.join(self.current_path, item_name)
+        self.load_directory(path)
+
     def create_folder(self, stdscr) -> Optional[str]:
-        """Prompt user to create a new folder"""
+        """Read a folder name and create it on the remote server."""
         height, width = stdscr.getmaxyx()
-        
-        # Create input window
-        input_win = curses.newwin(5, min(60, width - 4), height // 2 - 2, (width - min(60, width - 4)) // 2)
+        if height < 7 or width < 28:
+            return "Enlarge the terminal to create a folder."
+
+        window_width = min(64, width - 4)
+        input_win = curses.newwin(5, window_width, height // 2 - 2, (width - window_width) // 2)
+        input_win.keypad(True)
         input_win.box()
-        input_win.addstr(1, 2, "Create New Folder:", curses.A_BOLD)
+        input_win.addstr(1, 2, "Create New Folder", curses.A_BOLD)
         input_win.addstr(2, 2, "Name: ")
         input_win.refresh()
-        
-        # Enable cursor for input
-        curses.curs_set(1)
+
+        with suppress(curses.error):
+            curses.curs_set(1)
         curses.echo()
-        
-        # Get folder name
-        folder_name = ""
         try:
-            folder_name = input_win.getstr(2, 8, 40).decode('utf-8').strip()
-        except:
-            pass
+            folder_name = input_win.getstr(2, 8, window_width - 10).decode("utf-8").strip()
+        except (curses.error, UnicodeError):
+            return "Could not read the folder name."
         finally:
             curses.noecho()
-            curses.curs_set(0)
-        
-        if not folder_name:
+            with suppress(curses.error):
+                curses.curs_set(0)
+
+        if not folder_name or folder_name == "\x1b":
             return None
-        
-        # Validate folder name
-        if '/' in folder_name or folder_name in ['.', '..']:
-            return f"Invalid folder name: {folder_name}"
-        
-        # Create folder on remote server
+        return self.make_folder(folder_name)
+
+    def make_folder(self, name):
+        if name in {".", ".."} or "/" in name or not name.isprintable():
+            return "Enter a valid folder name without slashes or control characters."
         try:
-            new_path = os.path.join(self.current_path, folder_name)
-            cmd = f"mkdir -p '{new_path}'"
-            self.ssh_handler.execute_command(cmd)
-            return f"Created folder: {folder_name}"
-        except Exception as e:
-            return f"Error creating folder: {str(e)}"
-    
+            self.ssh_handler.open_sftp().mkdir(posixpath.join(self.current_path, name))
+        except (OSError, EOFError) as error:
+            return f"Cannot create folder {name}: {error}"
+        return f"Created folder: {name}"
+
     def open_in_vscode(self):
-        """Open current directory in VS Code"""
-        try:
-            host = self.ssh_handler.hostname
-            user = self.ssh_handler.username
-            port = self.ssh_handler.port
+        """Open the current directory or the selected workspace."""
+        path = self.current_path
+        workspace = False
+        if 0 <= self.selected_index < len(self.items):
+            name, kind = self.items[self.selected_index]
+            if kind != "dir" and name.endswith(".code-workspace"):
+                path = posixpath.join(path, name)
+                workspace = True
 
-            # By default open the current directory. If a .code-workspace file is
-            # selected, open that workspace file instead.
-            target_path = self.current_path
-            target_label = "directory"
-            if self.items and 0 <= self.selected_index < len(self.items):
-                selected_name, selected_type = self.items[self.selected_index]
-                if selected_type == "file" and selected_name.endswith('.code-workspace'):
-                    target_path = os.path.join(self.current_path, selected_name)
-                    target_label = "workspace"
+        return VSCodeRemote.open_remote_directory(
+            self.ssh_handler.hostname, self.ssh_handler.username, self.ssh_handler.port,
+            path, host_alias=self.vscode_host, workspace=workspace,
+        )
 
-            ssh_target = f"{user}@{host}"
-            if port != 22:
-                ssh_target += f":{port}"
-
-            # Open VS Code
-            subprocess.Popen(['code', '--remote', f'ssh-remote+{ssh_target}', target_path],
-                           stdout=subprocess.DEVNULL, 
-                           stderr=subprocess.DEVNULL)
-
-            if target_label == "workspace":
-                return True, f"Opening workspace {target_path} in VS Code..."
-
-            return True, f"Opening {target_path} in VS Code..."
-        except Exception as e:
-            return False, f"Error opening VS Code: {str(e)}"
-    
     def draw_ui(self, stdscr):
-        """Draw the terminal UI"""
-        stdscr.clear()
+        """Draw the terminal UI with labels that fit Windows and Unix terminals."""
+        stdscr.erase()
         height, width = stdscr.getmaxyx()
-        
-        # Header
+
+        def write(row, column, value, attr=0):
+            if row >= height or column >= width - 1:
+                return
+            value = "".join(char if char.isprintable() else "?" for char in value)
+            with suppress(curses.error):
+                stdscr.addstr(row, column, value[:width - column - 1], attr)
+
+        if height < 7 or width < 20:
+            write(0, 0, "Enlarge the terminal.")
+            stdscr.refresh()
+            return
+
         header = f"SSH Directory Browser - {self.ssh_handler.username}@{self.ssh_handler.hostname}"
-        stdscr.addstr(0, 0, header[:width-1], curses.A_REVERSE)
-        
-        # Current path
-        path_line = f"Path: {self.current_path}"
-        stdscr.addstr(1, 0, path_line[:width-1], curses.A_BOLD)
-        
-        # Help line
-        help_text = "↑/↓: Navigate | Enter: Open | 'o': VS Code (dir/.code-workspace) | 'n': New Folder | 'r': Refresh | 'q': Quit"
-        stdscr.addstr(2, 0, help_text[:width-1], curses.A_DIM)
-        
-        # Separator
-        stdscr.addstr(3, 0, "─" * (width-1))
-        
-        # Directory contents
-        display_height = height - 6  # Reserve space for header, footer, and status
-        
-        # Calculate visible range
-        if self.selected_index < self.scroll_offset:
-            self.scroll_offset = self.selected_index
-        elif self.selected_index >= self.scroll_offset + display_height:
+        write(0, 0, header, curses.A_REVERSE)
+        write(1, 0, f"Path: {self.current_path}", curses.A_BOLD)
+        write(2, 0, "Arrows: Move | Enter: Open | o: VS Code | n: New folder | h: Home | r: Refresh | q: Quit")
+        write(3, 0, "-" * (width - 1))
+
+        display_height = height - 6
+        self.scroll_offset = max(0, min(self.scroll_offset, self.selected_index))
+        if self.selected_index >= self.scroll_offset + display_height:
             self.scroll_offset = self.selected_index - display_height + 1
-        
-        # Display items
-        for i in range(self.scroll_offset, min(len(self.items), self.scroll_offset + display_height)):
-            y = 4 + i - self.scroll_offset
-            name, item_type = self.items[i]
-            
-            # Format display
-            if item_type == "dir":
-                display = f"📁 {name}/"
-                attr = curses.A_BOLD
-            elif item_type == "exec":
-                display = f"⚙️  {name}*"
-                attr = curses.A_NORMAL
-            elif item_type == "link":
-                display = f"🔗 {name}@"
-                attr = curses.A_DIM
-            elif name.endswith('.code-workspace'):
-                display = f"🧩 {name}"
-                attr = curses.A_NORMAL
-            else:
-                display = f"📄 {name}"
-                attr = curses.A_NORMAL
-            
-            # Highlight selected item
-            if i == self.selected_index:
+
+        suffixes = {"dir": "/", "exec": "*", "link": "@", "file": ""}
+        for index in range(self.scroll_offset, min(len(self.items), self.scroll_offset + display_height)):
+            name, item_type = self.items[index]
+            attr = curses.A_BOLD if item_type == "dir" else curses.A_NORMAL
+            if index == self.selected_index:
                 attr |= curses.A_REVERSE
-            
-            try:
-                stdscr.addstr(y, 2, display[:width-3], attr)
-            except curses.error:
-                pass  # Ignore errors from writing to last line
-        
-        # Status bar
-        status_y = height - 2
-        stdscr.addstr(status_y, 0, "─" * (width-1))
-        
-        if self.status_message:
-            status = self.status_message[:width-1]
-            stdscr.addstr(status_y + 1, 0, status, curses.A_BOLD)
-        else:
-            info = f"Items: {len(self.items)} | Selected: {self.selected_index + 1}/{len(self.items)}"
-            stdscr.addstr(status_y + 1, 0, info[:width-1])
-        
+            write(4 + index - self.scroll_offset, 2, name + suffixes[item_type], attr)
+
+        write(height - 2, 0, "-" * (width - 1))
+        count = len(self.items)
+        selected = self.selected_index + 1 if count else 0
+        write(height - 1, 0, self.status_message or f"Items: {count} | Selected: {selected}/{count}")
         stdscr.refresh()
-    
+
     def run(self, stdscr):
-        """Main event loop"""
-        curses.curs_set(0)  # Hide cursor
+        """Process terminal input until the user quits or launches VS Code."""
+        with suppress(curses.error):
+            curses.curs_set(0)
         stdscr.keypad(True)
-        
-        # Initialize colors if available
-        if curses.has_colors():
-            curses.init_pair(1, curses.COLOR_CYAN, curses.COLOR_BLACK)
-            curses.init_pair(2, curses.COLOR_GREEN, curses.COLOR_BLACK)
-        
-        # Load initial directory
-        self.items = self.get_directory_contents()
-        
+
+        sftp = self.ssh_handler.open_sftp()
+        start_path = self.current_path
+        if start_path == "~":
+            start_path = "."
+        elif start_path.startswith("~/"):
+            start_path = posixpath.join(sftp.normalize("."), start_path[2:].lstrip("/"))
+        self.current_path = sftp.normalize(start_path)
+        self.load_directory(self.current_path)
         while True:
             self.draw_ui(stdscr)
-            
-            # Get user input
             key = stdscr.getch()
-            
-            if key == ord('q') or key == ord('Q'):
-                break
-            elif key == curses.KEY_UP:
-                if self.selected_index > 0:
-                    self.selected_index -= 1
-                    self.status_message = ""
-            elif key == curses.KEY_DOWN:
-                if self.selected_index < len(self.items) - 1:
-                    self.selected_index += 1
-                    self.status_message = ""
-            elif key == ord('\n') or key == curses.KEY_ENTER:
-                # Enter selected item
-                if self.items and self.selected_index < len(self.items):
-                    name, item_type = self.items[self.selected_index]
-                    if item_type == "dir" or name == "..":
-                        self.navigate_to(name)
-                        self.status_message = ""
-                    else:
-                        if name.endswith('.code-workspace'):
-                            self.status_message = f"Select 'o' to open workspace: {name}"
-                        else:
-                            self.status_message = f"'{name}' is not a directory"
-            elif key == ord('o') or key == ord('O'):
-                # Open in VS Code
-                success, message = self.open_in_vscode()
-                self.status_message = message
-                if success:
-                    # Wait a moment to show the message, then exit
-                    stdscr.timeout(2000)
-                    stdscr.getch()
-                    break
-            elif key == ord('h') or key == ord('H'):
-                # Go to home directory
-                home_cmd = "echo $HOME"
-                home_path = self.ssh_handler.execute_command(home_cmd).strip()
-                if home_path:
-                    self.current_path = home_path
-                    self.selected_index = 0
-                    self.scroll_offset = 0
-                    self.items = self.get_directory_contents()
-                    self.status_message = f"Navigated to home: {home_path}"
-            elif key == ord('r') or key == ord('R'):
-                # Refresh
-                self.items = self.get_directory_contents()
-                self.status_message = "Refreshed"
-            elif key == ord('n') or key == ord('N'):
-                # Create new folder
-                result = self.create_folder(stdscr)
-                if result:
-                    self.status_message = result
-                    # Refresh directory listing
-                    self.items = self.get_directory_contents()
+            if key in (ord("q"), ord("Q")):
+                return
+            if key == curses.KEY_UP and self.selected_index > 0:
+                self.selected_index -= 1
+                self.status_message = ""
+            elif key == curses.KEY_DOWN and self.selected_index + 1 < len(self.items):
+                self.selected_index += 1
+                self.status_message = ""
+            elif key in (10, 13, curses.KEY_ENTER) and self.items:
+                name, item_type = self.items[self.selected_index]
+                if item_type == "dir":
+                    self.navigate_to(name)
+                elif name.endswith(".code-workspace"):
+                    self.status_message = f"Press o to open {name} in VS Code."
                 else:
-                    self.status_message = "Folder creation cancelled"
+                    self.status_message = f"{name} is not a directory."
+            elif key in (ord("o"), ord("O")):
+                success, self.status_message = self.open_in_vscode()
+                if success:
+                    self.draw_ui(stdscr)
+                    return
+            elif key in (ord("h"), ord("H")):
+                try:
+                    self.load_directory(sftp.normalize("."))
+                except (OSError, EOFError) as error:
+                    self.status_message = f"Cannot open the remote home directory: {error}"
+            elif key in (ord("r"), ord("R")):
+                self.load_directory(self.current_path, "Refreshed.", reset=False)
+            elif key in (ord("n"), ord("N")):
+                result = self.create_folder(stdscr)
+                self.load_directory(self.current_path, result or "Folder creation cancelled.", reset=False)
 
 
-def main():
-    """Main entry point"""
-    parser = argparse.ArgumentParser(
-        description="SSH Directory Browser - Browse remote directories and open in VS Code",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  %(prog)s user@hostname
-  %(prog)s user@hostname -p 2222
-  %(prog)s user@hostname --start-path /var/www
-  %(prog)s user@hostname -i ~/.ssh/id_rsa
-        """
-    )
-    parser.add_argument('host', help='SSH host in format user@hostname')
-    parser.add_argument('-p', '--port', type=int, default=22, help='SSH port (default: 22)')
-    parser.add_argument('-i', '--identity', help='SSH private key file')
-    parser.add_argument('--start-path', default='~', help='Starting directory (default: ~)')
-    parser.add_argument('--password', action='store_true', 
-                       help='Prompt for password authentication')
-    
-    args = parser.parse_args()
-    
-    # Parse user@host
-    if '@' not in args.host:
-        print("Error: Host must be in format user@hostname")
-        sys.exit(1)
-    
-    username, hostname = args.host.split('@', 1)
-    
-    # Import SSH handler
+def run_browser(hostname, username, port=22, key_file=None, start_path="~",
+                use_password=False, vscode_host=None):
+    from ssh_handler import SSHHandler
+
+    ssh = SSHHandler(hostname, username, port, key_filename=key_file, use_password=use_password)
+    print(f"Connecting to {username}@{hostname}:{port}...")
     try:
-        from ssh_handler import SSHHandler
-    except ImportError:
-        print("Error: ssh_handler module not found")
-        print("Make sure ssh_handler.py is in the same directory")
-        sys.exit(1)
-    
-    # Connect to SSH
-    print(f"Connecting to {username}@{hostname}:{args.port}...")
-    
-    try:
-        ssh = SSHHandler(
-            hostname=hostname,
-            username=username,
-            port=args.port,
-            key_filename=args.identity,
-            use_password=args.password
-        )
-        
         if not ssh.connect():
-            print("Failed to connect to SSH server")
-            sys.exit(1)
-        
-        print("Connected successfully!")
-        
-        # Resolve start path
-        start_path = args.start_path
-        if start_path == '~':
-            home_cmd = "echo $HOME"
-            start_path = ssh.execute_command(home_cmd).strip() or "/"
-        
-        # Start the browser
-        browser = DirectoryBrowser(ssh, start_path)
+            return None
+        browser = DirectoryBrowser(ssh, start_path, vscode_host)
         curses.wrapper(browser.run)
-        
-        # Cleanup
+        print("\nDisconnected.")
+        return browser.current_path
+    finally:
         ssh.disconnect()
-        print("\nDisconnected. Goodbye!")
-        
+
+
+def doctor():
+    terminal_ready = curses is not None
+    code_ready = VSCodeRemote.is_vscode_installed()
+    remote_ready = code_ready and VSCodeRemote.is_remote_ssh_installed()
+    print("Terminal (curses):", "OK" if terminal_ready else terminal_help())
+    print("VS Code CLI:", "OK" if code_ready else "Unavailable. Install VS Code and put code on PATH.")
+    print("Remote - SSH:", "OK" if remote_ready else "Install ms-vscode-remote.remote-ssh in VS Code.")
+    return 0 if terminal_ready and code_ready and remote_ready else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Browse SSH directories and open them in VS Code.")
+    parser.add_argument("host", nargs="?", help="user@hostname or the name of a saved host")
+    parser.add_argument("-p", "--port", type=int, help="SSH port (default: 22)")
+    parser.add_argument("-i", "--identity", help="SSH private key file")
+    parser.add_argument("--start-path", help="Remote starting directory (default: home)")
+    parser.add_argument("--password", action="store_true", help="Prompt for SSH password authentication")
+    parser.add_argument("--vscode-host", help="SSH config alias to use when opening VS Code")
+    parser.add_argument("--doctor", action="store_true", help="Check curses, VS Code and Remote - SSH")
+    args = parser.parse_args(argv)
+
+    if args.doctor:
+        return doctor()
+    if args.port is not None and not 1 <= args.port <= 65535:
+        parser.error("SSH port must be between 1 and 65535")
+    if curses is None:
+        print(terminal_help(), file=sys.stderr)
+        return 1
+
+    try:
+        if not args.host:
+            from host_selector import main as select_host
+
+            if args.port is not None or args.identity or args.start_path or args.password or args.vscode_host:
+                parser.error("connection options require a host")
+            return select_host([])
+        if "@" not in args.host:
+            from config_manager import ConfigManager
+            from host_selector import connect_to_host
+
+            host = ConfigManager().get_host(args.host)
+            if host is None:
+                parser.error(f"saved host {args.host!r} was not found")
+            return 0 if connect_to_host(host, args) else 1
+
+        username, hostname = args.host.rsplit("@", 1)
+        hostname = hostname.removeprefix("[").removesuffix("]")
+        if not username or not hostname or any(char.isspace() for char in username + hostname):
+            parser.error("enter a host in the form user@hostname")
+        path = run_browser(hostname, username, args.port or 22, args.identity,
+                           args.start_path or "~", args.password, args.vscode_host)
+        return 0 if path is not None else 1
     except KeyboardInterrupt:
-        print("\n\nInterrupted by user")
-        sys.exit(0)
-    except Exception as e:
-        print(f"\nError: {str(e)}")
-        sys.exit(1)
+        print("\nInterrupted.")
+        return 130
+    except Exception as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

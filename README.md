@@ -3,7 +3,7 @@
 A terminal-based directory browser that lets you SSH into a remote server, navigate through directories interactively, and open selected directories or `.code-workspace` files directly in VS Code using the Remote-SSH extension.
 
 ![Terminal UI](https://img.shields.io/badge/Terminal-Based-blue)
-![Python](https://img.shields.io/badge/Python-3.7+-green)
+![Python](https://img.shields.io/badge/Python-3.11%2B-green)
 ![VS Code](https://img.shields.io/badge/VS%20Code-Remote--SSH-purple)
 
 
@@ -19,78 +19,55 @@ A terminal-based directory browser that lets you SSH into a remote server, navig
 
 ## Requirements
 
-- Python 3.7 or higher
-- VS Code with Remote-SSH extension
-- SSH access to remote server
+- Python 3.11 or newer. The test matrix covers Python 3.11–3.14 on macOS, Ubuntu, and Windows x64.
+- An SSH account on a Unix-like server with SFTP enabled.
+- VS Code with the [Remote - SSH extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-ssh) and an OpenSSH client to open remote folders and workspaces in the editor.
 
 ## Installation
 
-### 1. Install from PyPI (recommended)
+### Windows 11 (PowerShell)
 
-```bash
-pip install ssh-to-code
+Install 64-bit Python 3.14 and VS Code. Open PowerShell in Windows Terminal and run:
+
+```powershell
+py -3.14 -m pip install --user pipx
+py -3.14 -m pipx ensurepath
 ```
 
-### 2. Linux/Ubuntu (recommended): install with pipx
+Open a new terminal, then run:
 
-Ubuntu and other modern Debian-based systems may block global `pip` installs with PEP 668 (`externally-managed-environment`).
-For CLI tools like `ssh-to-code`, `pipx` is the safest option:
+```powershell
+pipx install --python 3.14 ssh-to-code
+code --install-extension ms-vscode-remote.remote-ssh
+ssh-browse --doctor
+```
 
-```bash
-sudo apt update
-sudo apt install -y pipx
-pipx ensurepath
+### macOS and Linux
 
-# Restart terminal, then:
+Install `pipx` with `brew install pipx` on macOS or `sudo apt install pipx` on Ubuntu. Run `pipx ensurepath`, then open a new terminal.
+
+```sh
 pipx install ssh-to-code
-ssh-browse --help
+code --install-extension ms-vscode-remote.remote-ssh
+ssh-browse --doctor
 ```
 
-### 3. Verify CLI installation
+On macOS, use **Shell Command: Install 'code' command in PATH** in the VS Code Command Palette if the CLI is missing.
 
-```bash
-ssh-browse --help
-```
+### Install from a source checkout
 
-### 4. (Optional) Install from source for development
-
-```bash
-git clone <repository-url>
-cd ssh-to-code
-pip install -e .
-```
-
-### 5. (Source install only) Install dependencies manually
-
-```bash
-pip install paramiko
-```
-
-Or use the provided requirements file:
-
-```bash
-pip install -r requirements.txt
-```
-
-### 6. (Source install only) Make the script executable
-
-```bash
-chmod +x ssh_dir_browser.py
-```
-
-### 7. (Optional, source install only) Add to PATH
-
-For easy access from anywhere:
-
-```bash
-# Add to your ~/.bashrc or ~/.zshrc
-export PATH="$PATH:/path/to/ssh-to-code"
-
-# Or create a symlink
-sudo ln -s /path/to/ssh-to-code/ssh_dir_browser.py /usr/local/bin/ssh-browse
-```
+Use `pipx install --editable .` from the repository root, or run `python -m pip install -e .` inside an active virtual environment.
 
 ## Quick Start
+
+Before the first connection, verify your server's SSH fingerprint with its administrator. Connect with OpenSSH once to save the verified key to `~/.ssh/known_hosts`. For example, from PowerShell:
+
+```powershell
+ssh dev@dev.example.com
+ssh-browse dev@dev.example.com --start-path "/srv/My Project"
+```
+
+For non-default ports, use the same port on both commands. If a server key has changed, verify the new fingerprint before updating `known_hosts`.
 
 ### Basic Usage
 
@@ -169,7 +146,25 @@ When you press `o`, the application will:
 Make sure you have:
 - VS Code installed with the `code` command in your PATH
 - Remote-SSH extension installed in VS Code
-- SSH host properly configured (or the app will help configure it)
+- A working OpenSSH connection from the machine running VS Code
+
+VS Code authenticates separately from the browser. If VS Code needs a custom key, port, or other SSH options, add an alias to your OpenSSH config (`$HOME/.ssh/config` on Windows and `~/.ssh/config` on macOS/Linux). For example:
+
+```sshconfig
+Host dev-editor
+    HostName dev.example.com
+    User dev
+    Port 2222
+    IdentityFile "~/.ssh/dev key"
+```
+
+After verifying and saving the server's key with `ssh dev-editor`, use the same settings in the browser and pass the alias to VS Code:
+
+```powershell
+ssh-browse dev@dev.example.com -p 2222 -i "$HOME/.ssh/dev key" --vscode-host dev-editor
+```
+
+When saving a host with `ssh-browse-config add`, enter the alias at the VS Code prompt. You can also set `"vscode_host": "dev-editor"` in an existing saved host's JSON entry.
 
 ### Authentication Methods
 
@@ -191,7 +186,9 @@ The tool supports multiple authentication methods:
 
 ### Saving SSH Hosts
 
-You can save frequently used SSH connections:
+Use `ssh-browse-config add` to save a host, `ssh-browse myserver` to connect to it, or `ssh-browse` to display the saved-host selector.
+
+You can also save hosts from Python:
 
 ```python
 from config_manager import ConfigManager
@@ -239,7 +236,7 @@ ssh-to-code/
 ├── ssh_handler.py           # SSH connection management
 ├── vscode_integration.py    # VS Code Remote-SSH integration
 ├── config_manager.py        # Configuration file management
-├── requirements.txt         # Python dependencies
+├── pyproject.toml            # Package and dependency metadata
 ├── config.json.example      # Example configuration
 └── README.md               # This file
 ```
@@ -271,33 +268,13 @@ Navigate to your project directory and press `o` to open it in VS Code.
 
 ## Troubleshooting
 
-### VS Code Command Not Found
+### VS Code setup
 
-Make sure VS Code is installed and the `code` command is in your PATH:
-
-```bash
-# For macOS
-# Open VS Code, press Cmd+Shift+P, type "shell command"
-# Select "Shell Command: Install 'code' command in PATH"
-
-# For Linux
-sudo ln -s /usr/share/code/bin/code /usr/local/bin/code
-
-# Verify installation
-code --version
-```
-
-### Remote-SSH Extension Not Installed
-
-Install it from VS Code:
-1. Open VS Code
-2. Go to Extensions (Cmd+Shift+X)
-3. Search for "Remote - SSH"
-4. Install the extension from Microsoft
+Run `ssh-browse --doctor` to check the Python terminal module, VS Code CLI, and Remote - SSH extension. On Windows, reopen PowerShell after installing VS Code so the updated `PATH` takes effect.
 
 ### SSH Connection Issues
 
-- Verify SSH key permissions: `chmod 600 ~/.ssh/id_rsa`
+- On macOS and Linux, check that your private key is readable only by your user: `chmod 600 ~/.ssh/id_rsa`.
 - Test SSH connection manually: `ssh user@hostname`
 - Check if SSH agent is running: `ssh-add -l`
 - Add key to agent: `ssh-add ~/.ssh/id_rsa`
@@ -349,14 +326,12 @@ import curses
 
 # Connect to server
 ssh = SSHHandler("example.com", "myuser", port=22)
-ssh.connect()
-
-# Browse directories
-browser = DirectoryBrowser(ssh, start_path="/var/www")
-curses.wrapper(browser.run)
-
-# Cleanup
-ssh.disconnect()
+if ssh.connect():
+    try:
+        browser = DirectoryBrowser(ssh, start_path="/var/www")
+        curses.wrapper(browser.run)
+    finally:
+        ssh.disconnect()
 ```
 
 ## Contributing

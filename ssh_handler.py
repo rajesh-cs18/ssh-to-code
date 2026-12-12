@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
-"""
-SSH Connection Handler
-Manages SSH connections and remote command execution
-"""
+"""Manage verified SSH connections and SFTP sessions."""
 
-import paramiko
 import getpass
 import os
 import sys
+import warnings
+from pathlib import Path
 from typing import Optional
+
+import paramiko
+
+
+class UnknownHostKey(paramiko.SSHException):
+    """The server has no entry in the user's known_hosts file."""
+
+
+class RequireKnownHost(paramiko.RejectPolicy):
+    def missing_host_key(self, client, hostname, key):
+        raise UnknownHostKey(f"Server {hostname!r} is missing from ~/.ssh/known_hosts")
 
 
 class SSHHandler:
-    """Handle SSH connections and command execution"""
-    
-    def __init__(self, hostname: str, username: str, port: int = 22, 
+    """Handle SSH connections and remote operations."""
+
+    def __init__(self, hostname: str, username: str, port: int = 22,
                  key_filename: Optional[str] = None, use_password: bool = False,
                  key_passphrase: Optional[str] = None):
         self.hostname = hostname
@@ -25,209 +34,159 @@ class SSHHandler:
         self.key_passphrase = key_passphrase
         self.client: Optional[paramiko.SSHClient] = None
         self.connected = False
-    
-    def _load_private_key(self, key_path: str, passphrase: Optional[str] = None):
-        """Load and decrypt private key file"""
-        key_path = os.path.expanduser(key_path)
-        
-        if not os.path.exists(key_path):
-            raise FileNotFoundError(f"Key file not found: {key_path}")
-        
-        # Try different key types (DSS removed in Paramiko 3.0+)
-        key_types = [
-            ('RSA', paramiko.RSAKey),
-            ('Ed25519', paramiko.Ed25519Key),
-            ('ECDSA', paramiko.ECDSAKey),
-        ]
-        
-        # Add DSS support if available (Paramiko < 3.0)
-        if hasattr(paramiko, 'DSSKey'):
-            key_types.append(('DSS', paramiko.DSSKey))
-        
-        for key_name, key_class in key_types:
+        self._sftp: Optional[paramiko.SFTPClient] = None
+
+    @staticmethod
+    def _load_private_key(key_path, passphrase=None):
+        encrypted = False
+        for key_class in (paramiko.Ed25519Key, paramiko.ECDSAKey, paramiko.RSAKey):
             try:
-                # Try loading with passphrase if provided
-                if passphrase:
-                    return key_class.from_private_key_file(key_path, password=passphrase)
-                else:
-                    return key_class.from_private_key_file(key_path)
-            except paramiko.ssh_exception.PasswordRequiredException:
-                # Key is encrypted, need passphrase
-                if passphrase is None:
-                    # This is expected for encrypted keys without passphrase
-                    raise
-                # Continue to next key type if passphrase didn't work
+                return key_class.from_private_key_file(str(key_path), password=passphrase)
+            except paramiko.PasswordRequiredException:
+                encrypted = True
+            except (paramiko.SSHException, ValueError):
                 continue
-            except paramiko.ssh_exception.SSHException:
-                # Not this key type, try next
-                continue
-            except (AttributeError, Exception):
-                # Other error (including missing key class), try next key type
-                continue
-        
-        # If we get here, couldn't load the key
-        raise paramiko.ssh_exception.SSHException(f"Unable to load key from {key_path}")
-    
-    def _try_key_authentication(self, connect_kwargs: dict, key_path: str) -> bool:
-        """Try to authenticate with a key file, handling encrypted keys"""
+
+        if encrypted and passphrase is None:
+            raise paramiko.PasswordRequiredException(f"Key is encrypted: {key_path}")
+        raise paramiko.SSHException(f"Unable to read private key: {key_path}")
+
+    @staticmethod
+    def _prompt_secret(prompt):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            return getpass.getpass(prompt)
+
+    def _unlock_key(self, key_path):
+        if self.key_passphrase is not None:
+            return self._load_private_key(key_path, self.key_passphrase)
+
+        if not sys.stdin.isatty():
+            raise paramiko.PasswordRequiredException(f"Unlock {key_path} in a terminal or add it to your SSH agent.")
+        for attempt in range(1, 4):
+            passphrase = self._prompt_secret(f"Passphrase for {key_path} ({attempt}/3): ")
+            try:
+                return self._load_private_key(key_path, passphrase)
+            except paramiko.SSHException:
+                print("Could not unlock the key.")
+        raise paramiko.AuthenticationException(f"Unable to unlock {key_path}")
+
+    def _connect(self, **auth):
+        self.disconnect()
+        self.client = paramiko.SSHClient()
+        known_hosts = Path.home() / ".ssh" / "known_hosts"
         try:
-            # First try without passphrase
-            pkey = self._load_private_key(key_path)
-            connect_kwargs['pkey'] = pkey
-            return True
-        except paramiko.ssh_exception.PasswordRequiredException:
-            # Key is encrypted, prompt for passphrase
-            print(f"\n🔐 Key file is encrypted: {key_path}")
-            
-            # Try up to 3 times
-            for attempt in range(3):
+            self.client.load_system_host_keys(str(known_hosts))
+        except FileNotFoundError:
+            pass
+        self.client.set_missing_host_key_policy(RequireKnownHost())
+        self.client.connect(
+            self.hostname, port=self.port, username=self.username,
+            timeout=10, banner_timeout=10, auth_timeout=15, **auth,
+        )
+        self.connected = True
+
+    def _connect_with_default_keys(self):
+        try:
+            self._connect(allow_agent=True, look_for_keys=True)
+            return
+        except (paramiko.AuthenticationException, paramiko.PasswordRequiredException):
+            pass
+        except paramiko.SSHException as error:
+            # Paramiko's default auth path uses this generic error when it found no keys.
+            if str(error) != "No authentication methods available":
+                raise
+
+        for name in ("id_ed25519", "id_ecdsa", "id_rsa"):
+            key_path = Path.home() / ".ssh" / name
+            try:
+                self._load_private_key(key_path)
+            except paramiko.PasswordRequiredException:
                 try:
-                    passphrase = getpass.getpass(f"Enter passphrase for key (attempt {attempt + 1}/3): ")
-                    
-                    if not passphrase:
-                        print("Passphrase cannot be empty for encrypted keys")
-                        continue
-                    
-                    pkey = self._load_private_key(key_path, passphrase)
-                    connect_kwargs['pkey'] = pkey
-                    print("✓ Key decrypted successfully")
-                    return True
-                    
-                except paramiko.ssh_exception.SSHException:
-                    if attempt < 2:
-                        print("✗ Incorrect passphrase, try again")
-                    else:
-                        print("✗ Failed to decrypt key after 3 attempts")
-                        return False
-            return False
-        except Exception as e:
-            print(f"Warning: Could not load key {key_path}: {str(e)}")
-            return False
-    
+                    self._connect(pkey=self._unlock_key(key_path), allow_agent=False, look_for_keys=False)
+                    return
+                except paramiko.AuthenticationException:
+                    continue
+            except (OSError, paramiko.SSHException):
+                continue
+        if not sys.stdin.isatty():
+            raise paramiko.AuthenticationException("No SSH key was accepted. Use an SSH agent, -i, or --password in a terminal.")
+        self._connect_with_password()
+
+    def _connect_with_password(self):
+        password = self._prompt_secret(f"Password for {self.username}@{self.hostname}: ")
+        self._connect(password=password, allow_agent=False, look_for_keys=False)
+
     def connect(self) -> bool:
-        """Establish SSH connection with support for encrypted keys"""
+        """Check the server's SSH key and authenticate."""
         try:
-            self.client = paramiko.SSHClient()
-            self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            
-            connect_kwargs = {
-                'hostname': self.hostname,
-                'username': self.username,
-                'port': self.port,
-                'timeout': 10,
-            }
-            
-            key_auth_success = False
-            
-            # Try key-based authentication first
-            if self.key_filename:
+            if self.use_password:
+                self._connect_with_password()
+            elif self.key_filename:
                 key_path = os.path.expanduser(self.key_filename)
-                if not os.path.exists(key_path):
-                    print(f"✗ Key file not found: {key_path}")
-                    print("\nOptions:")
-                    print("  1. Check the path to your PEM/key file")
-                    print("  2. Use password authentication with --password flag")
-                    print("  3. Use SSH agent authentication (ssh-add your key)")
-                else:
-                    print(f"🔑 Using key file: {key_path}")
-                    key_auth_success = self._try_key_authentication(connect_kwargs, key_path)
-                    
-                    if not key_auth_success:
-                        print("\n💡 Options:")
-                        print("  1. Try password authentication (will prompt below)")
-                        print("  2. Check if you have the correct passphrase")
-                        print("  3. Add key to SSH agent: ssh-add", key_path)
+                try:
+                    key = self._load_private_key(key_path)
+                except paramiko.PasswordRequiredException:
+                    key = self._unlock_key(key_path)
+                self._connect(pkey=key, allow_agent=False, look_for_keys=False)
             else:
-                # Try default SSH keys
-                default_keys = [
-                    os.path.expanduser('~/.ssh/id_rsa'),
-                    os.path.expanduser('~/.ssh/id_ed25519'),
-                    os.path.expanduser('~/.ssh/id_ecdsa'),
-                ]
-                
-                existing_keys = [k for k in default_keys if os.path.exists(k)]
-                if existing_keys:
-                    print(f"🔍 Trying default SSH keys...")
-                    for key_path in existing_keys:
-                        print(f"  Trying: {key_path}")
-                        if self._try_key_authentication(connect_kwargs, key_path):
-                            key_auth_success = True
-                            break
-                
-                if not key_auth_success:
-                    # Fall back to SSH agent
-                    connect_kwargs['look_for_keys'] = False
-                    connect_kwargs['allow_agent'] = True
-            
-            # Password authentication
-            if self.use_password or (not key_auth_success and not connect_kwargs.get('pkey')):
-                if not self.use_password:
-                    print("\n🔐 Key authentication not available. Trying password authentication...")
-                
-                password = getpass.getpass(f"Password for {self.username}@{self.hostname}: ")
-                connect_kwargs['password'] = password
-                connect_kwargs['look_for_keys'] = False
-                connect_kwargs['allow_agent'] = False
-                # Remove pkey if we're using password
-                connect_kwargs.pop('pkey', None)
-            
-            try:
-                self.client.connect(**connect_kwargs)
-                self.connected = True
-                print("✓ Connected successfully!")
-                return True
-                
-            except paramiko.AuthenticationException as e:
-                print(f"\n✗ Authentication failed: {str(e)}")
-                print("\n🔧 Troubleshooting:")
-                print("  1. Check your username and hostname")
-                print("  2. Verify key file has correct permissions (chmod 600)")
-                print("  3. Ensure your key is authorized on the server")
-                print("  4. Try: ssh -v " + f"{self.username}@{self.hostname}" + " (for debug info)")
-                print("  5. Add key to SSH agent: ssh-add /path/to/key")
-                return False
-                    
-        except paramiko.AuthenticationException as e:
-            print(f"\n✗ Authentication failed: {str(e)}")
-            return False
-        except paramiko.SSHException as e:
-            print(f"\n✗ SSH connection error: {str(e)}")
-            return False
-        except Exception as e:
-            print(f"\n✗ Connection error: {str(e)}")
-            return False
-    
-    def execute_command(self, command: str, timeout: int = 10) -> str:
-        """Execute a command on the remote server and return output"""
-        if not self.connected or not self.client:
+                self._connect_with_default_keys()
+            return True
+        except UnknownHostKey as error:
+            port_option = f" -p {self.port}" if self.port != 22 else ""
+            print(error, file=sys.stderr)
+            print(f"Verify the server fingerprint with your administrator, then connect once with "
+                  f"ssh{port_option} {self.username}@{self.hostname} to save it.", file=sys.stderr)
+        except paramiko.BadHostKeyException:
+            print(f"The SSH host key for {self.hostname} has changed. "
+                  "Verify the new fingerprint before updating known_hosts.", file=sys.stderr)
+        except (paramiko.SSHException, OSError, EOFError, getpass.GetPassWarning) as error:
+            print(f"SSH connection failed: {error}", file=sys.stderr)
+        finally:
+            if not self.connected:
+                self.disconnect()
+        return False
+
+    def open_sftp(self) -> paramiko.SFTPClient:
+        """Open or reuse the SFTP session tied to this connection."""
+        if not self.connected or self.client is None:
             raise RuntimeError("Not connected to SSH server")
-        
+        if self._sftp is None:
+            self._sftp = self.client.open_sftp()
+            self._sftp.get_channel().settimeout(10)
+        return self._sftp
+
+    def execute_command(self, command: str, timeout: int = 10) -> str:
+        """Execute a command on the remote server and return its output."""
+        if not self.connected or self.client is None:
+            raise RuntimeError("Not connected to SSH server")
+
         try:
-            stdin, stdout, stderr = self.client.exec_command(command, timeout=timeout)
+            _, stdout, stderr = self.client.exec_command(command, timeout=timeout)
             exit_code = stdout.channel.recv_exit_status()
-            
-            output = stdout.read().decode('utf-8', errors='ignore')
-            error = stderr.read().decode('utf-8', errors='ignore')
-            
+            output = stdout.read().decode("utf-8", errors="ignore")
+            error = stderr.read().decode("utf-8", errors="ignore")
             if exit_code != 0 and error:
                 raise RuntimeError(f"Command failed: {error}")
-            
             return output
-            
-        except Exception as e:
-            raise RuntimeError(f"Command execution failed: {str(e)}")
-    
+        except Exception as error:
+            raise RuntimeError(f"Command execution failed: {error}") from error
+
     def disconnect(self):
-        """Close SSH connection"""
-        if self.client:
-            self.client.close()
-            self.connected = False
-    
+        """Close the SFTP and SSH sessions."""
+        sftp, self._sftp = self._sftp, None
+        client, self.client = self.client, None
+        self.connected = False
+        try:
+            if sftp is not None:
+                sftp.close()
+        finally:
+            if client is not None:
+                client.close()
+
     def __enter__(self):
-        """Context manager entry"""
         self.connect()
         return self
-    
+
     def __exit__(self, exc_type, exc_val, exc_tb):
-        """Context manager exit"""
         self.disconnect()

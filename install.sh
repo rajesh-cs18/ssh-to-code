@@ -3,14 +3,16 @@
 
 set -e
 
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
 echo "SSH Directory Browser - Installation"
 echo "======================================"
 echo ""
 
 # Check Python version
 echo "Checking Python version..."
-python3 --version || {
-    echo "Error: Python 3 is required but not found"
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || {
+    echo "Error: Python 3.11 or newer is required"
     exit 1
 }
 
@@ -38,10 +40,10 @@ if [ -d "venv" ]; then
 fi
 
 
-# Install dependencies
+# Install the package and its console commands
 echo ""
-echo "Installing Python dependencies..."
-pip install -r requirements.txt
+echo "Installing ssh-to-code..."
+python3 -m pip install .
 
 # Check VS Code
 echo ""
