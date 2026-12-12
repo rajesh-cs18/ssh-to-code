@@ -1,13 +1,13 @@
 [build-system]
-requires = ["setuptools>=40.8.0", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ssh-to-code"
-version = "1.0.2"
+version = "1.1.0"
 description = "Terminal-based SSH directory browser with VS Code integration"
 readme = "README.md"
-requires-python = ">=3.7"
+requires-python = ">=3.11"
 license = "MIT"
 authors = [
     {name = "Rajesh", email = "rajesh-cs18@users.noreply.github.com"}
@@ -21,18 +21,18 @@ classifiers = [
     "Intended Audience :: System Administrators",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.7",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: System :: Systems Administration",
     "Topic :: Utilities",
 ]
 dependencies = [
     "paramiko>=3.0.0",
+    "windows-curses>=2.4.2; sys_platform == 'win32'",
 ]
 
 [project.urls]
@@ -43,6 +43,7 @@ dependencies = [
 
 [project.scripts]
 ssh-browse = "ssh_dir_browser:main"
+ssh-browse-config = "save_config:main"
 
 [tool.setuptools]
 py-modules = ["ssh_dir_browser", "ssh_handler", "vscode_integration", "config_manager", "host_selector", "save_config"]

@@ -4,11 +4,9 @@ Interactive SSH Configuration Manager
 Easily save and manage frequently used SSH connections
 """
 
-import sys
+import argparse
 import os
-
-# Add current directory to path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sys
 
 from config_manager import ConfigManager
 
@@ -42,7 +40,6 @@ def add_host_interactive():
         if overwrite != 'yes':
             print("Cancelled.")
             return False
-        config.remove_host(name)
     
     hostname = input("Hostname or IP (e.g., 'example.com', '1.2.3.4'): ").strip()
     if not hostname:
@@ -55,7 +52,13 @@ def add_host_interactive():
         return False
     
     port_input = input("Port (default: 22): ").strip()
-    port = int(port_input) if port_input else 22
+    try:
+        port = int(port_input) if port_input else 22
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        print("Port must be between 1 and 65535.")
+        return False
     
     key_file = input("Path to SSH key file (optional, press Enter to skip): ").strip()
     if key_file:
@@ -69,8 +72,7 @@ def add_host_interactive():
         key_file = None
     
     default_path = input("Default starting directory (optional, press Enter to skip): ").strip()
-    if not default_path:
-        default_path = None
+    vscode_host = input("VS Code SSH config alias (optional, press Enter to skip): ").strip()
     
     # Confirm
     print("\n" + "-" * 60)
@@ -82,6 +84,8 @@ def add_host_interactive():
         print(f"  Key file:     {key_file}")
     if default_path:
         print(f"  Start path:   {default_path}")
+    if vscode_host:
+        print(f"  VS Code alias: {vscode_host}")
     print("-" * 60)
     
     confirm = input("\nSave this configuration? (yes/no): ").strip().lower()
@@ -92,18 +96,15 @@ def add_host_interactive():
             username=username,
             port=port,
             key_file=key_file,
-            default_path=default_path
+            default_path=default_path,
+            vscode_host=vscode_host,
+            replace=existing is not None,
         )
         
         if success:
             print(f"\n✅ Configuration '{name}' saved successfully!")
             print(f"\nYou can now connect with:")
-            print(f"  ./ssh-browse {name}")
-            print(f"  # or")
-            print(f"  python ssh_dir_browser.py {username}@{hostname} -p {port}", end="")
-            if key_file:
-                print(f" -i {key_file}", end="")
-            print()
+            print(f"  ssh-browse {name}")
             return True
         else:
             print("\n❌ Failed to save configuration")
@@ -122,7 +123,7 @@ def list_hosts():
     
     if not hosts:
         print("No saved configurations found.\n")
-        print("💡 Add one with: python save_config.py add")
+        print("💡 Add one with: ssh-browse-config add")
         return
     
     print(f"Found {len(hosts)} saved configuration(s):\n")
@@ -136,9 +137,11 @@ def list_hosts():
             print(f"   Start path: {host['default_path']}")
         if 'last_path' in host:
             print(f"   Last used:  {host['last_path']}")
+        if 'vscode_host' in host:
+            print(f"   VS Code alias: {host['vscode_host']}")
         print()
     
-    print("Connect with: ./ssh-browse <name>")
+    print("Connect with: ssh-browse <name>")
     print(f"Config file: {config.config_path}\n")
 
 
@@ -185,52 +188,28 @@ def remove_host_interactive():
 
 
 def quick_add_from_command():
-    """Quick add from command line arguments"""
-    if len(sys.argv) < 4:
-        print("Usage: python save_config.py quick <name> <user@host> [options]")
-        print("\nOptions:")
-        print("  -i <key_file>        Path to SSH key")
-        print("  -p <port>            SSH port (default: 22)")
-        print("  --path <dir>         Default starting directory")
-        print("\nExample:")
-        print("  python save_config.py quick myserver ubuntu@example.com -i ~/key.pem --path /var/www")
-        return
-    
-    name = sys.argv[2]
-    user_host = sys.argv[3]
-    
-    if '@' not in user_host:
-        print("❌ Invalid format. Use: user@hostname")
-        return
-    
-    username, hostname = user_host.split('@', 1)
-    
-    # Parse options
-    port = 22
-    key_file = None
-    default_path = None
-    
-    i = 4
-    while i < len(sys.argv):
-        if sys.argv[i] == '-i' and i + 1 < len(sys.argv):
-            key_file = os.path.expanduser(sys.argv[i + 1])
-            i += 2
-        elif sys.argv[i] == '-p' and i + 1 < len(sys.argv):
-            port = int(sys.argv[i + 1])
-            i += 2
-        elif sys.argv[i] == '--path' and i + 1 < len(sys.argv):
-            default_path = sys.argv[i + 1]
-            i += 2
-        else:
-            i += 1
-    
+    """Save a host from command line arguments."""
+    parser = argparse.ArgumentParser(prog="ssh-browse-config quick")
+    parser.add_argument("name", help="Name for the saved connection")
+    parser.add_argument("host", help="user@hostname")
+    parser.add_argument("-i", "--identity", help="SSH private key file")
+    parser.add_argument("-p", "--port", type=int, default=22, help="SSH port (default: 22)")
+    parser.add_argument("--path", help="Default remote directory")
+    parser.add_argument("--vscode-host", help="SSH config alias to use when opening VS Code")
+    args = parser.parse_args(sys.argv[2:])
+    username, separator, hostname = args.host.rpartition("@")
+    if not separator or not username or not hostname:
+        parser.error("enter a host in the form user@hostname")
+    if not 1 <= args.port <= 65535:
+        parser.error("SSH port must be between 1 and 65535")
+
     config = ConfigManager()
-    
-    if config.add_host(name, hostname, username, port, key_file, default_path):
-        print(f"✅ Configuration '{name}' saved!")
-        print(f"\nConnect with: ./ssh-browse {name}")
-    else:
-        print(f"❌ Failed to save configuration")
+    key_file = os.path.expanduser(args.identity) if args.identity else None
+    if config.add_host(args.name, hostname, username, args.port, key_file, args.path,
+                       vscode_host=args.vscode_host):
+        print(f"Saved {args.name!r}. Connect with ssh-browse {args.name}")
+        return 0
+    return 1
 
 
 def show_help():
@@ -240,31 +219,31 @@ SSH Directory Browser - Configuration Manager
 ==============================================
 
 USAGE:
-  python save_config.py [command]
+  ssh-browse-config [command]
 
 COMMANDS:
   add, a              Add new host configuration (interactive)
   list, ls, l         List all saved configurations
   remove, rm, r       Remove a host configuration
-  quick <name> ...    Quick add from command line
+  quick <name> ...    Quick add from command line (use quick --help for options)
   help, h             Show this help message
 
 EXAMPLES:
 
 1. Interactive mode (recommended for first time):
-   python save_config.py add
+   ssh-browse-config add
 
 2. Quick add from command line:
-   python save_config.py quick myec2 ubuntu@ec2-1-2-3-4.compute.amazonaws.com -i ~/aws-key.pem
+   ssh-browse-config quick myec2 ubuntu@ec2-1-2-3-4.compute.amazonaws.com -i ~/aws-key.pem
 
 3. List all saved hosts:
-   python save_config.py list
+   ssh-browse-config list
 
 4. Remove a host:
-   python save_config.py remove
+   ssh-browse-config remove
 
 5. After saving, connect with:
-   ./ssh-browse myec2
+   ssh-browse myec2
 
 CONFIGURATION FILE:
   Location: ~/.ssh-dir-browser.json
@@ -322,19 +301,20 @@ def main():
     command = sys.argv[1].lower()
     
     if command in ['add', 'a']:
-        add_host_interactive()
+        return 0 if add_host_interactive() else 1
     elif command in ['list', 'ls', 'l']:
         list_hosts()
     elif command in ['remove', 'rm', 'r']:
         remove_host_interactive()
     elif command == 'quick':
-        quick_add_from_command()
+        return quick_add_from_command()
     elif command in ['help', 'h', '--help', '-h']:
         show_help()
     else:
         print(f"Unknown command: {command}")
-        print("Run 'python save_config.py help' for usage information")
+        print("Run 'ssh-browse-config help' for usage information")
+        return 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

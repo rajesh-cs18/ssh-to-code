@@ -2,6 +2,23 @@
 
 All notable changes to the SSH Directory Browser project will be documented in this file.
 
+## [1.1.0] - 2026-12-12
+
+### Added
+
+- Native Windows x64 installation for PowerShell with a Windows-only terminal dependency.
+- `ssh-browse --doctor` for terminal and VS Code setup checks.
+- Saved-host support in the installed `ssh-browse` command and an installed `ssh-browse-config` command.
+- `--vscode-host` for passing an OpenSSH config alias to VS Code Remote - SSH.
+
+### Changed
+
+- SSH checks server keys in `~/.ssh/known_hosts`. Verify new server fingerprints with OpenSSH before connecting. Changed keys are rejected.
+- SSH agent and default keys are tried before falling back to a password.
+- Browsing and folder creation use SFTP with POSIX remote paths. Remote servers must have SFTP enabled.
+- Empty directories retain their parent entry. VS Code receives remote folder and workspace URIs, including paths with spaces.
+- Python 3.11 is the minimum. The release workflow validates and tests the built wheel on macOS, Ubuntu, and Windows x64 before publishing.
+
 ## [1.0.2] - 2026-07-13
 
 ### Added
@@ -11,7 +28,7 @@ All notable changes to the SSH Directory Browser project will be documented in t
 ### Changed
 - Package version bumped to `1.0.2` in `pyproject.toml`
 
-## [1.1.0] - 2025-12-21
+## Development notes from December 2025
 
 ### Added
 - **Create New Folder**: Press `n` to create a new folder in the current directory
