@@ -78,6 +78,22 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: python -m unittest discover -s "${{ github.workspace }}/tests" -v
 
+      - name: Check the installed VS Code CLI on Windows
+        if: runner.os == 'Windows' && matrix.python == '3.14'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archive = Join-Path $env:RUNNER_TEMP 'vscode.zip'
+          $code = Join-Path $env:RUNNER_TEMP 'VS Code'
+          Invoke-WebRequest 'https://update.code.visualstudio.com/latest/win32-x64-archive/stable' -OutFile $archive
+          Expand-Archive $archive $code
+          New-Item -ItemType Directory (Join-Path $code 'data') | Out-Null
+          $bin = Join-Path $code 'bin'
+          $env:PATH = "$bin;$env:PATH"
+          & (Join-Path $bin 'code.cmd') --install-extension ms-vscode-remote.remote-ssh
+          ssh-browse --doctor
+
   pypi-publish:
     if: github.event_name == 'release'
     needs: [release-build, verify-wheel]

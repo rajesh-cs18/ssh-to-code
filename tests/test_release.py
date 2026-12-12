@@ -72,6 +72,28 @@ class BrowserTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["env"]["ELECTRON_RUN_AS_NODE"], "1")
             self.assertFalse(run.call_args.kwargs.get("shell", False))
 
+    def test_windows_cli_uses_the_version_selected_by_the_shim(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / "Code.exe").touch()
+            shim = root / "bin" / "code.cmd"
+            shim.parent.mkdir()
+            shim.write_text(
+                r'"%~dp0..\Code.exe" "%~dp0..\c1c08d4bc3\resources\app\out\cli.js" %*',
+                encoding="ascii",
+            )
+            legacy = root / "resources" / "app" / "out" / "cli.js"
+            versioned = root / "c1c08d4bc3" / legacy.relative_to(root)
+            for path in (legacy, versioned):
+                path.parent.mkdir(parents=True)
+                path.touch()
+
+            with patch("vscode_integration.sys.platform", "win32"), patch(
+                "vscode_integration.shutil.which", return_value=str(shim)
+            ):
+                command, _ = VSCodeRemote._cli()
+            self.assertEqual(command[1], str(versioned))
+
     def test_doctor_exits_successfully_when_ready(self):
         with patch.object(VSCodeRemote, "is_vscode_installed", return_value=True), patch.object(
             VSCodeRemote, "is_remote_ssh_installed", return_value=True

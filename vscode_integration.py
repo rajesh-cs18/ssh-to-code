@@ -5,12 +5,19 @@ Helper functions for opening directories in VS Code via Remote-SSH
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Optional, Tuple
 from urllib.parse import quote
+
+
+WINDOWS_CLI_PATH = re.compile(
+    r'"%~dp0\.\.\\((?:[0-9a-f]{7,40}\\)?resources\\app\\out\\cli\.js)"',
+    re.IGNORECASE,
+)
 
 
 class VSCodeRemote:
@@ -24,16 +31,22 @@ class VSCodeRemote:
                 return [code], None
         else:
             wrapper = shutil.which("code.cmd")
-            root = Path(wrapper).resolve().parent.parent if wrapper else None
-            if root is None:
+            shim = Path(wrapper).resolve() if wrapper else None
+            if shim:
+                root = shim.parent.parent
+            else:
                 executable = shutil.which("Code.exe")
-                if executable:
-                    root = Path(executable).resolve().parent
+                root = Path(executable).resolve().parent if executable else None
+                shim = root / "bin" / "code.cmd" if root else None
             if root:
                 code = root / "Code.exe"
                 cli = root / "resources" / "app" / "out" / "cli.js"
+                if shim and shim.is_file():
+                    match = WINDOWS_CLI_PATH.search(shim.read_text(encoding="utf-8-sig", errors="replace"))
+                    if match:
+                        cli = root.joinpath(*PureWindowsPath(match.group(1)).parts)
                 if code.is_file() and cli.is_file():
-                    # Launch the same CLI as code.cmd without routing paths through cmd.exe.
+                    # Use the CLI selected by the official shim without sending remote URIs through cmd.exe.
                     env = os.environ.copy()
                     env.pop("VSCODE_DEV", None)
                     env["ELECTRON_RUN_AS_NODE"] = "1"
