@@ -2,7 +2,7 @@
 
 All notable changes to the SSH Directory Browser project will be documented in this file.
 
-## [1.1.0] - Unreleased
+## [1.1.0] - 2026-12-12
 
 ### Added
 
