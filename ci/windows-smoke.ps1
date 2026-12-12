@@ -74,6 +74,21 @@ $null = New-Item -ItemType Directory $settingsDir -Force
 $codeBin = Join-Path $code 'bin'
 $env:PATH = "$codeBin;$env:PATH"
 & (Join-Path $codeBin 'code.cmd') --install-extension ms-vscode-remote.remote-ssh
+Get-Content (Join-Path $codeBin 'code.cmd')
+& (Join-Path $codeBin 'code.cmd') --version
+@'
+import shutil
+from vscode_integration import VSCodeRemote
+
+print("code.cmd from Python:", shutil.which("code.cmd"))
+try:
+    command, _ = VSCodeRemote._cli()
+    print("CLI prefix:", command)
+    result = VSCodeRemote._run_cli("--version")
+    print("CLI exit, stdout, stderr:", result.returncode, repr(result.stdout), repr(result.stderr))
+except (OSError, TimeoutError) as error:
+    print(type(error).__name__, str(error))
+'@ | python -
 ssh-browse --doctor
 try {
     @'
